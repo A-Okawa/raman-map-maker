@@ -6,25 +6,24 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import io
+import json
 import os
 from datetime import date
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from matplotlib.colors import ListedColormap, TwoSlopeNorm
 from plotly.subplots import make_subplots
 
 import rmap_core as rc
-from figure_style import STYLE_DEFAULTS, apply_mpl_style, export_figure, font_rcparams, mm_to_inches, register_bundled_fonts
+import rmap_figure as rf
+from figure_style import export_figure, register_bundled_fonts
 
-APP_VERSION = "0.2.0"
-LAST_UPDATED = "2026-11-13"
+APP_VERSION = "0.3.0"
+LAST_UPDATED = "2026-11-27"
 FAIL_GREY = "#C8C8C8"
 INK = "#1a1a1a"
 BLUE, ORANGE, GREEN = "#0072B2", "#D55E00", "#009E73"
@@ -260,14 +259,7 @@ def map_axes():
 
 def grid_for_plot(values):
     """2-D array [other, depth] sorted so that depth increases to the right, plus the axis values."""
-    d, o = map_axes()
-    d_vals, o_vals = np.unique(np.round(d, 6)), np.unique(np.round(o, 6))
-    di, oi = np.searchsorted(d_vals, np.round(d, 6)), np.searchsorted(o_vals, np.round(o, 6))
-    z = np.full((len(o_vals), len(d_vals)), np.nan)
-    z[oi, di] = np.asarray(values, float)
-    idx = np.full((len(o_vals), len(d_vals)), -1)
-    idx[oi, di] = np.arange(len(d))
-    return z, d_vals, o_vals, idx
+    return rf.grid(*map_axes(), values)
 
 
 QUANTITIES = {
@@ -568,84 +560,169 @@ with tab_prof:
 
 
 # ============================================================================== tab 4: figure and export
-def paper_figure(content: str, width_mm: float, height_mm: float, quantity: str, font_pt: float, show_points: bool):
-    style = {**STYLE_DEFAULTS, "margin_left": 0.0, "margin_right": 1.0, "margin_bottom": 0.0, "margin_top": 1.0}
-    with matplotlib.rc_context({**font_rcparams(style), "font.size": font_pt, "axes.labelsize": font_pt, "xtick.labelsize": font_pt - 0.5,
-                                "ytick.labelsize": font_pt - 0.5, "axes.linewidth": 0.8, "xtick.major.width": 0.8, "ytick.major.width": 0.8,
-                                "xtick.major.size": 3, "ytick.major.size": 3}):
-        fig = plt.figure(figsize=(mm_to_inches(width_mm), mm_to_inches(height_mm)))
-        both = content == "both"
-        gs = fig.add_gridspec(1, 2 if both else 1, left=0.13 if not both else 0.075, right=0.975, bottom=0.17, top=0.95, wspace=0.42)
-        k = 0
-        if content in ("map", "both"):
-            ax = fig.add_subplot(gs[0, k]); k += 1
-            vals = judged[quantity].to_numpy(float).copy()
-            vals[~judged["ok"].to_numpy()] = np.nan
-            z, d_vals, o_vals, _ = grid_for_plot(vals)
-            sd_, so_ = (d_vals[1] - d_vals[0]) if len(d_vals) > 1 else step_d, (o_vals[1] - o_vals[0]) if len(o_vals) > 1 else 1.0
-            extent = [d_vals[0] - sd_ / 2, d_vals[-1] + sd_ / 2, o_vals[0] - so_ / 2, o_vals[-1] + so_ / 2]
-            ax.imshow(np.zeros_like(z), cmap=ListedColormap([FAIL_GREY]), extent=extent, origin="lower", aspect="equal" if len(o_vals) > 1 else "auto", interpolation="nearest")
-            finite = vals[np.isfinite(vals)]
-            if quantity == "shift" and len(finite):
-                lim = float(max(np.nanpercentile(np.abs(finite), 98), 0.5))
-                im = ax.imshow(z, cmap="RdBu_r", norm=TwoSlopeNorm(0.0, -lim, lim), extent=extent, origin="lower", aspect="equal" if len(o_vals) > 1 else "auto", interpolation="nearest")
-            else:
-                im = ax.imshow(z, cmap="viridis", extent=extent, origin="lower", aspect="equal" if len(o_vals) > 1 else "auto", interpolation="nearest")
-            ax.axvline(0, color="black", lw=0.8, ls=(0, (4, 2)))
-            ax.set_xlabel("Depth from surface (µm)")
-            if len(o_vals) > 1:
-                ax.set_ylabel("Position along surface (µm)")
-            else:
-                ax.set_yticks([])
-            cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
-            cb.set_label(QUANTITIES[quantity][1])
-            cb.outline.set_linewidth(0.8)
-        if content in ("profile", "both"):
-            ax = fig.add_subplot(gs[0, k])
-            p_ = prof[prof["n_ok"] > 0]
-            if info["ref_n"]:
-                ax.axvspan(ref_from, max(depth_max, ref_from) + step_d / 2, color="0.9", lw=0, zorder=0)
-            ax.axhline(0, color="0.45", lw=0.8, ls=(0, (4, 2)), zorder=1)
-            if show_points and mode != "line":
-                ok_ = judged[judged["ok"]]
-                ax.plot(ok_["depth_um"], ok_["shift"], "o", ms=2.2, mfc="0.7", mec="none", zorder=2)
-            ax.errorbar(p_["depth_um"], p_["shift"], yerr=p_["shift_ci95"].fillna(0), fmt="o-", ms=3.5, lw=1.0, color=BLUE, mfc=BLUE, mec="white", mew=0.4,
-                        ecolor=BLUE, elinewidth=0.8, capsize=1.8, zorder=3)
-            ax.set_xlabel("Depth from surface (µm)")
-            ax.set_ylabel("Shift from reference (cm$^{-1}$)")
-            ax.set_xlim(min(0.0, float(p_["depth_um"].min()) - step_d) if len(p_) else 0.0, depth_max + step_d / 2)
-            ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
-    return fig, style
+FIG_LABEL_HELP = ui(
+    "Raman Maker・XRD Maker と同じ書き方です。`cm^{-1}`（上付き）、`Yb_{2}Si_{2}O_{7}`（下付き）、`<i>…</i>`（斜体）、`<b>…</b>`（太字）。"
+    "文字を選んで Ctrl+I / Ctrl+B / Ctrl+,（下付き）/ Ctrl+.（上付き）でも入ります（Mac は ⌘）。Enter で図に反映、空欄にするとその文字を出しません。"
+    "図のフォントに日本語の字形はないので、英数字で書いてください。",
+    "Same markup as Raman Maker / XRD Maker: `cm^{-1}` (superscript), `Yb_{2}Si_{2}O_{7}` (subscript), `<i>…</i>` (italic), `<b>…</b>` (bold). "
+    "Or select text and press Ctrl+I / Ctrl+B / Ctrl+, (subscript) / Ctrl+. (superscript) (⌘ on a Mac). Press Enter to update; leave empty to omit the text. "
+    "The figure fonts have no Japanese glyphs; use Latin text.")
+
+
+def _fig_init():
+    """Figure options live in st.session_state['fig_<name>']. A copy outside the widgets survives a change of file."""
+    saved = st.session_state.get("_fig_saved")
+    if saved is None:
+        saved = dict(rf.FIG_DEFAULTS)
+        if mode != "line":                                   # a 2-D map: next to the profile, two-column width
+            saved.update(layout="side", width_mm=180.0, height_mm=70.0)
+    for k, v in rf.figure_options(saved).items():
+        st.session_state.setdefault(f"fig_{k}", v)
+
+
+def _fig_apply(options: dict):
+    for k, v in rf.figure_options(options).items():
+        if k in options:
+            st.session_state[f"fig_{k}"] = v
+
+
+def _fig_quantity_changed():
+    """The colour-bar label and the colour map follow the quantity, unless they were edited."""
+    old, new = st.session_state.get("_fig_prev_q", "shift"), st.session_state["fig_quantity"]
+    if st.session_state.get("fig_label_colorbar", "") in ("", rf.QUANTITY_LABELS[old]):
+        st.session_state["fig_label_colorbar"] = rf.QUANTITY_LABELS[new]
+    if st.session_state.get("fig_cmap") == rf.default_cmap(old):
+        st.session_state["fig_cmap"] = rf.default_cmap(new)
+    st.session_state["_fig_prev_q"] = new
 
 
 with tab_out:
     st.subheader(ui("論文用の図", "Figure for the paper"))
-    c1, c2, c3, c4, c5 = st.columns(5)
-    content = c1.selectbox(ui("内容", "Content"), ["both", "map", "profile"], index=2 if mode == "line" else 0, key=f"fig_content_{mode}",
-                           format_func=lambda c: {"both": ui("マップ＋プロファイル", "map + profile"), "map": ui("マップ", "map"), "profile": ui("プロファイル", "profile")}[c])
-    fig_q = c2.selectbox(ui("マップの量", "Map quantity"), list(QUANTITIES), key="fig_q", format_func=lambda q: QUANTITIES[q][0])
-    width_mm = c3.number_input(ui("幅 (mm)", "Width (mm)"), 40.0, 250.0, 180.0 if content == "both" else 88.0, 1.0, key=f"fig_w_{content}")
-    height_mm = c4.number_input(ui("高さ (mm)", "Height (mm)"), 30.0, 250.0, 70.0, 1.0, key="fig_h")
-    font_pt = c5.number_input(ui("文字 (pt)", "Font (pt)"), 5.0, 14.0, 7.0, 0.5, key="fig_font")
-    show_points = st.checkbox(ui("プロファイルに各点の値も描く", "also draw the individual points on the profile"), value=True, key="fig_points")
-    figp, fstyle = paper_figure(content, width_mm, height_mm, fig_q, font_pt, show_points)
+    fig_file = st.file_uploader(ui("保存した図の設定を開く（JSON、任意）", "Open saved figure settings (JSON, optional)"), type=["json"], key="fig_upload",
+                                help=ui("下の「図の設定 (JSON)」または「設定 (JSON)」で保存したファイル。ラベル・範囲・寸法などが戻ります（解析の設定は変わりません）。",
+                                        "A file saved with 'Figure settings (JSON)' or 'Settings (JSON)' below. Restores labels, ranges, size etc. (the analysis settings stay as they are)."))
+    _fig_init()
+    if fig_file is not None:
+        fig_sig = hashlib.sha1(fig_file.getvalue()).hexdigest()
+        if st.session_state.get("_fig_loaded") != fig_sig:
+            st.session_state["_fig_loaded"] = fig_sig
+            try:
+                loaded = json.loads(fig_file.getvalue().decode("utf-8-sig"))
+                loaded = loaded.get("options", loaded.get("figure")) if isinstance(loaded, dict) else None
+                if not isinstance(loaded, dict):
+                    raise ValueError
+                _fig_apply(loaded)
+                st.session_state["_fig_prev_q"] = st.session_state["fig_quantity"]
+            except (ValueError, UnicodeDecodeError):
+                st.error(ui("図の設定として読めませんでした。", "This file does not contain figure settings."))
+    st.session_state.setdefault("_fig_prev_q", st.session_state["fig_quantity"])
+
+    c1, c2, c3, c4, c5, c6 = st.columns([1.3, 1.5, 1.2, 0.8, 0.8, 0.8])
+    c1.selectbox(ui("内容", "Content"), rf.FIG_CHOICES["content"], key="fig_content",
+                 format_func=lambda c: {"both": ui("マップ（帯）＋プロファイル", "map (strip) + profile"), "map": ui("マップ（帯）", "map (strip)"), "profile": ui("プロファイル", "profile")}[c])
+    c2.selectbox(ui("並べ方", "Layout"), rf.FIG_CHOICES["layout"], key="fig_layout", disabled=st.session_state["fig_content"] != "both",
+                 format_func=lambda c: {"stack": ui("縦（深さの軸を共有）", "stacked (shared depth axis)"), "side": ui("横並び", "side by side")}[c])
+    c3.selectbox(ui("マップの量", "Map quantity"), rf.FIG_CHOICES["quantity"], key="fig_quantity", format_func=lambda q: QUANTITIES[q][0], on_change=_fig_quantity_changed)
+    c4.number_input(ui("幅 (mm)", "Width (mm)"), *rf.FIG_BOUNDS["width_mm"], step=1.0, key="fig_width_mm")
+    c5.number_input(ui("高さ (mm)", "Height (mm)"), *rf.FIG_BOUNDS["height_mm"], step=1.0, key="fig_height_mm")
+    c6.number_input(ui("文字 (pt)", "Font (pt)"), *rf.FIG_BOUNDS["font_pt"], step=0.5, key="fig_font_pt")
+    st.caption(ui("同じ深さの 1 列を平均したとき、マップは 1 本の帯になります。目安：1 段 88 mm、2 段 180 mm。",
+                  "With line averaging the map is a single strip. Typical widths: 88 mm (one column), 180 mm (two columns)."))
+
+    with st.expander(ui("ラベル（図の中の文字）", "Labels (text in the figure)"), expanded=True):
+        l1, l2 = st.columns(2)
+        l1.text_input(ui("深さの軸", "Depth axis"), key="fig_label_depth", help=FIG_LABEL_HELP)
+        l2.text_input(ui("プロファイルの縦軸", "Profile y axis"), key="fig_label_profile", help=FIG_LABEL_HELP)
+        l1.text_input(ui("カラーバー", "Colour bar"), key="fig_label_colorbar", help=FIG_LABEL_HELP)
+        l2.text_input(ui("マップの縦軸（各点・点数指定のとき）", "Map y axis (2-D maps)"), key="fig_label_position", help=FIG_LABEL_HELP)
+        l1.text_input(ui("パネル記号（マップ・帯）", "Panel letter (map / strip)"), key="fig_panel_map", help=ui("例：`b`。太字で左上に出ます。空欄なら出しません。", "e.g. `b`; drawn bold at the top left. Empty = none."))
+        l2.text_input(ui("パネル記号（プロファイル）", "Panel letter (profile)"), key="fig_panel_profile", help=ui("例：`c`。太字で左上に出ます。空欄なら出しません。", "e.g. `c`; drawn bold at the top left. Empty = none."))
+        st.caption(ui("例：`SiC TO shift (cm^{-1})`、`Δ<i>ω</i> (cm^{-1})`、`Depth from surface (µm)`。",
+                      "e.g. `SiC TO shift (cm^{-1})`, `Δ<i>ω</i> (cm^{-1})`, `Depth from surface (µm)`."))
+
+    with st.expander(ui("軸の範囲・目盛り・色", "Ranges, ticks and colours")):
+        r1, r2, r3, r4 = st.columns(4)
+        r1.checkbox(ui("深さの範囲を自動", "Automatic depth range"), key="fig_x_auto")
+        r2.number_input(ui("深さ 最小 (µm)", "Depth min (µm)"), *rf.FIG_BOUNDS["x_min"], step=1.0, key="fig_x_min", disabled=st.session_state["fig_x_auto"])
+        r3.number_input(ui("深さ 最大 (µm)", "Depth max (µm)"), *rf.FIG_BOUNDS["x_max"], step=1.0, key="fig_x_max", disabled=st.session_state["fig_x_auto"])
+        r4.number_input(ui("深さの目盛り間隔（0＝自動）", "Depth tick step (0 = auto)"), *rf.FIG_BOUNDS["x_step"], step=1.0, key="fig_x_step")
+        r1, r2, r3, r4 = st.columns(4)
+        r1.checkbox(ui("シフトの範囲を自動", "Automatic shift range"), key="fig_y_auto")
+        r2.number_input(ui("シフト 最小 (cm⁻¹)", "Shift min (cm⁻¹)"), *rf.FIG_BOUNDS["y_min"], step=0.5, key="fig_y_min", disabled=st.session_state["fig_y_auto"])
+        r3.number_input(ui("シフト 最大 (cm⁻¹)", "Shift max (cm⁻¹)"), *rf.FIG_BOUNDS["y_max"], step=0.5, key="fig_y_max", disabled=st.session_state["fig_y_auto"])
+        r4.number_input(ui("シフトの目盛り間隔（0＝自動）", "Shift tick step (0 = auto)"), *rf.FIG_BOUNDS["y_step"], step=0.5, key="fig_y_step")
+        r1, r2, r3, r4 = st.columns(4)
+        r1.checkbox(ui("色の範囲を自動", "Automatic colour range"), key="fig_c_auto",
+                    help=ui("自動のとき、シフトは 0 を中心に対称（絶対値の 98 パーセンタイル、最小 ±0.5）、ほかの量は最小〜最大です。",
+                            "Automatic: the shift is symmetric about 0 (98th percentile of the absolute value, at least ±0.5); other quantities run from min to max."))
+        r2.number_input(ui("色 最小", "Colour min"), *rf.FIG_BOUNDS["c_min"], step=0.5, key="fig_c_min", disabled=st.session_state["fig_c_auto"])
+        r3.number_input(ui("色 最大", "Colour max"), *rf.FIG_BOUNDS["c_max"], step=0.5, key="fig_c_max", disabled=st.session_state["fig_c_auto"])
+        r4.selectbox(ui("カラーマップ", "Colour map"), rf.COLORMAPS, key="fig_cmap",
+                     help=ui("シフトには 0 が白になる発散型（RdBu_r など）が向きます。", "For the shift, a diverging map with white at 0 (RdBu_r etc.) suits best."))
+
+    with st.expander(ui("見た目と配置", "Appearance and layout")):
+        a1, a2, a3, a4 = st.columns(4)
+        a1.color_picker(ui("プロファイルの色", "Profile colour"), key="fig_color")
+        a2.number_input(ui("マーカー (pt)", "Marker (pt)"), *rf.FIG_BOUNDS["marker_size"], step=0.5, key="fig_marker_size")
+        a3.number_input(ui("線の太さ (pt)", "Line width (pt)"), *rf.FIG_BOUNDS["line_width"], step=0.1, key="fig_line_width")
+        a4.number_input(ui("軸の太さ (pt)", "Axes width (pt)"), *rf.FIG_BOUNDS["axes_width"], step=0.1, key="fig_axes_width")
+        a1, a2, a3, a4 = st.columns(4)
+        a1.selectbox(ui("フォント", "Font"), rf.FIG_CHOICES["font_family"], key="fig_font_family")
+        a2.number_input(ui("目盛りの長さ (pt)", "Tick length (pt)"), *rf.FIG_BOUNDS["tick_length"], step=0.5, key="fig_tick_length")
+        a3.selectbox(ui("カラーバーの位置", "Colour bar"), rf.FIG_CHOICES["colorbar"], key="fig_colorbar",
+                     format_func=lambda c: {"auto": ui("自動（縦並びは上、ほかは右）", "automatic (above when stacked, else right)"), "right": ui("右", "right"), "top": ui("上", "above")}[c])
+        a4.number_input(ui("帯の高さ (mm)", "Strip height (mm)"), *rf.FIG_BOUNDS["strip_mm"], step=0.5, key="fig_strip_mm",
+                        help=ui("縦並びで、1 列平均の帯を描くときの高さ。", "Height of the strip of line averages in the stacked layout."))
+        b1, b2, b3, b4 = st.columns(4)
+        b1.checkbox(ui("誤差棒（95% CI）", "Error bars (95% CI)"), key="fig_error_bars")
+        b2.checkbox(ui("点を線でつなぐ", "Connect the points"), key="fig_connect")
+        b3.checkbox(ui("各点の値も描く", "Individual points"), key="fig_points", disabled=mode == "line",
+                    help=ui("1 列平均のときは、各列が 1 本のスペクトルなので描く点がありません。", "With line averaging each line is one spectrum, so there are no individual points."))
+        b4.checkbox(ui("基準領域の帯", "Reference band"), key="fig_ref_band")
+        b1, b2, b3, b4 = st.columns(4)
+        b1.checkbox(ui("シフト 0 の破線", "Zero line"), key="fig_zero_line")
+        b2.checkbox(ui("表面の破線（マップ）", "Surface line (map)"), key="fig_surface_line")
+        b3.checkbox(ui("プロファイルを枠で囲む", "Box around the profile"), key="fig_box")
+        b4.number_input(ui("横並びのマップの幅（割合）", "Map share of the width (side by side)"), *rf.FIG_BOUNDS["map_share"], step=0.05, key="fig_map_share")
+        g1, g2, g3, g4, g5 = st.columns(5)
+        g1.checkbox(ui("余白を自動", "Automatic margins"), key="fig_margin_auto")
+        for col_, (key_, ja_, en_) in zip((g2, g3, g4, g5), (("margin_left", "左 (mm)", "Left (mm)"), ("margin_right", "右 (mm)", "Right (mm)"),
+                                                           ("margin_bottom", "下 (mm)", "Bottom (mm)"), ("margin_top", "上 (mm)", "Top (mm)"))):
+            col_.number_input(ui(ja_, en_), *rf.FIG_BOUNDS[key_], step=0.5, key=f"fig_{key_}", disabled=st.session_state["fig_margin_auto"])
+
+    fig_opts = rf.figure_options({k: st.session_state[f"fig_{k}"] for k in rf.FIG_DEFAULTS})
+    st.session_state["_fig_saved"] = fig_opts
+    fig_data = rf.figure_data(binned, judged, prof, info, axis, depth_all, ref_from, mode == "line")
+    figp, fstyle, fig_notes = rf.draw(fig_data, fig_opts)
+    content, width_mm = fig_opts["content"], fig_opts["width_mm"]
+    for ja_, en_ in fig_notes:
+        st.warning(en_ if EN else ja_)
+    cut = rf.text_overflow(figp)
+    if cut:
+        sides = {"left": ui("左", "left"), "right": ui("右", "right"), "bottom": ui("下", "bottom"), "top": ui("上", "top")}
+        st.warning(ui("文字が図の外にはみ出しています（", "Text reaches outside the figure (") + ", ".join(f"{sides[c.split()[0]]} {c.split(' ', 1)[1]}" for c in cut)
+                   + ui("）。「余白を自動」を外して余白を増やすか、図を大きくしてください。", "). Untick 'Automatic margins' and widen the margin, or enlarge the figure."))
     png = export_figure(figp, "png", 300, fstyle)
     st.image(png, width=min(1000, int(width_mm * 5.2)))
     stem = os.path.splitext(name)[0]
-    d1, d2, d3, _ = st.columns([1, 1, 1, 3])
+    d1, d2, d3, d4, d5, _ = st.columns([1, 1.3, 1.3, 1, 1.6, 1.8])
     d1.download_button("PDF", export_figure(figp, "pdf", 300, fstyle), file_name=f"{stem}_{content}.pdf", mime="application/pdf", **WIDE_DOWNLOAD)
     d2.download_button("PNG (600 dpi)", export_figure(figp, "png", 600, fstyle), file_name=f"{stem}_{content}.png", mime="image/png", **WIDE_DOWNLOAD)
-    d3.download_button("SVG", export_figure(figp, "svg", 300, fstyle), file_name=f"{stem}_{content}.svg", mime="image/svg+xml", **WIDE_DOWNLOAD)
-    plt.close(figp)
-    st.caption(ui("図の文字は英語です。灰色＝不合格で値のない点、破線＝表面、灰色の帯＝基準領域。図の説明文に、平均の単位・合格点数・誤差棒の意味を書いてください（下のレポートに記載があります）。",
-                  "Grey = failed points without a value; dashed line = surface; grey band = reference region. State the averaging unit, the number of passing points and the meaning of the error bars in the caption (see the report below)."))
+    d3.download_button("TIFF (600 dpi)", export_figure(figp, "tiff", 600, fstyle), file_name=f"{stem}_{content}.tiff", mime="image/tiff", **WIDE_DOWNLOAD)
+    d4.download_button("SVG", export_figure(figp, "svg", 300, fstyle), file_name=f"{stem}_{content}.svg", mime="image/svg+xml", **WIDE_DOWNLOAD)
+    d5.download_button(ui("図の設定 (JSON)", "Figure settings (JSON)"), rc.to_json_bytes({"format": rf.FIGURE_FORMAT, "app_version": APP_VERSION, "options": fig_opts}),
+                       file_name=f"{stem}_figure.json", mime="application/json", **WIDE_DOWNLOAD)
+    st.caption(ui(f"書き出しは指定した寸法（{width_mm:g} × {fig_opts['height_mm']:g} mm）のままで、切り詰めません。灰色＝不合格で値のない点、破線＝表面、灰色の帯＝基準領域。"
+                  "図の説明文に、平均の単位・合格点数・誤差棒の意味を書いてください（下のレポートに記載があります）。",
+                  f"Exports keep the size you set ({width_mm:g} × {fig_opts['height_mm']:g} mm); nothing is cropped. Grey = failed points without a value; dashed line = surface; grey band = reference region. "
+                  "State the averaging unit, the number of passing points and the meaning of the error bars in the caption (see the report below)."))
 
     st.subheader(ui("データと記録", "Data and record"))
     settings = rc.settings_dict(app_version=APP_VERSION, file=name, sha1_16=digest, band=preset, window=[float(lo), float(hi)], spikes_removed=bool(repair),
                                 fit="Lorentzian + linear baseline, least squares (SciPy curve_fit, trf), equal weights",
                                 averaging=dict(mode=mode, columns_per_bin=bx, rows_per_bin=by), depth_axis=axis, surface_side="low" if direction == 1 else "high",
                                 surface_um=surface, surface_guess_um=geom["surface_um"], reference_from_um=ref_from, qc=qc, check_band=check_name,
-                                window_mean_to_um=win_to, map=meta)
+                                window_mean_to_um=win_to, map=meta, figure=fig_opts)
     lines = [f"Raman Map Maker {APP_VERSION} (core {rc.CORE_VERSION})  {date.today().isoformat()}", f"file: {name}  (sha1 {digest})",
              f"map: {meta['n_columns']} x {meta['n_rows']} points, step {meta['step_x_um']:g} x {meta['step_y_um']:g} um, {meta['scan_type']}, laser {meta['laser_nm']:.1f} nm, "
              f"{meta['channel_cm1']:.2f} cm-1 per channel, {meta['software']}",
@@ -673,3 +750,53 @@ with tab_out:
     e4.download_button(ui("設定 (JSON)", "Settings (JSON)"), rc.to_json_bytes(settings), file_name=f"{stem}_settings.json", mime="application/json", **WIDE_DOWNLOAD)
     st.caption(ui("各点の CSV には、不合格の点も理由つきですべて入っています（ok・reason・warn 列）。", "The per-point CSV contains every point, including the failed ones with their reason (columns ok, reason, warn)."))
     st.code(report, language="text")
+
+# ============================================================================== sidebar: PC version
+st.sidebar.divider()
+try:
+    from build_bundle import create_bundle_bytes
+    st.sidebar.download_button(ui("PC 版をダウンロード (ZIP)", "Download the PC version (ZIP)"), data=create_bundle_bytes(), file_name="Raman-Map-Maker-PC.zip",
+                               mime="application/zip", **WIDE_DOWNLOAD)
+    st.sidebar.caption(ui("展開して setup → launch の順に実行すると、この PC だけで動きます（README を参照）。",
+                          "Unzip, run setup and then launch to use the app on this PC only (see the README)."))
+except (ImportError, FileNotFoundError):
+    pass
+
+# ============================================================================== text shortcuts (same as Raman Maker / XRD Maker)
+_SHORTCUTS_HTML = """<script>
+(function () {
+  const P = window.parent;
+  if (!P || !P.document) return;
+  const handler = function (e) {
+    const el = e.target;
+    if (!el || !(el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && (el.type === 'text' || !el.type)))) return;
+    if (el.getAttribute('role') === 'combobox' || (el.closest && el.closest('[data-baseweb="select"]'))) return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const k = e.key;
+    let open = null, close = null;
+    if (k === 'i' || k === 'I') { open = '<i>'; close = '</i>'; }
+    else if (k === 'b' || k === 'B') { open = '<b>'; close = '</b>'; }
+    else if (k === ',' || k === '=') { open = '_{'; close = '}'; }
+    else if (k === '.' || k === '+') { open = '^{'; close = '}'; }
+    if (!open) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const v = el.value || '';
+    const a = (el.selectionStart == null) ? v.length : el.selectionStart;
+    const b = (el.selectionEnd == null) ? a : el.selectionEnd;
+    const nv = v.slice(0, a) + open + v.slice(a, b) + close + v.slice(b);
+    const proto = el.tagName === 'TEXTAREA' ? P.HTMLTextAreaElement.prototype : P.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, nv);
+    el.dispatchEvent(new P.Event('input', { bubbles: true }));
+    el.setSelectionRange(a + open.length, b + open.length);
+  };
+  if (P.__ramanMapMakerKeys) P.document.removeEventListener('keydown', P.__ramanMapMakerKeys, true);
+  P.__ramanMapMakerKeys = handler;
+  P.document.addEventListener('keydown', handler, true);
+})();
+</script>"""
+if hasattr(st, "iframe"):
+    st.iframe(_SHORTCUTS_HTML, height="content")
+else:
+    import streamlit.components.v1 as components
+    components.html(_SHORTCUTS_HTML, height=0)

@@ -1,5 +1,8 @@
 .streamlit/secrets.toml*
 __pycache__/
 .venv/
+dist/
+wheelhouse/
+.pytest_cache/
 *.pyc
 *.wdf

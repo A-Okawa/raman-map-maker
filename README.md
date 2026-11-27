@@ -1,15 +1,39 @@
 # Raman Map Maker
 
-Renishaw WiRE のラマンマップ（.wdf）を読み込み、全点で 1 本のバンドをフィットして、位置・シフトのマップと深さプロファイルを作る Streamlit アプリです。Raman Maker（スペクトルの描画）とは別のアプリで、図の体裁（`figure_style.py`・`palettes.py`・`rich_text.py`・`fonts/`・`colors.csv`）は Raman Maker と同じファイルを使っています。片方を直したら、もう片方にもコピーしてください。
+Renishaw WiRE のラマンマップ（.wdf）を読み込み、全点で 1 本のバンドをフィットして、位置・シフトのマップと深さプロファイルを作る Streamlit アプリです。Raman Maker（スペクトルの描画）とは別のアプリで、図の体裁（`figure_style.py`・`palettes.py`・`rich_text.py`・`fonts/`・`colors.csv`）は Raman Maker と同じファイルを使っています。図そのものは `rmap_figure.py` が描きます。片方を直したら、もう片方にもコピーしてください。
 
-## 起動
+- Web 版：このリポジトリを Streamlit Community Cloud で公開して、ブラウザで使います（下の「公開（Streamlit Cloud）」）。
+- PC 版：ZIP を展開して Python で動かします。一度セットアップすれば、インターネット接続なしで使えます（下の「PC 版のセットアップ」）。
+
+## 起動（開発用）
 
 ```
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Streamlit Community Cloud では、このフォルダを GitHub のリポジトリにして `app.py` を指定します。パスワードを付ける場合は Secrets に `password = "..."` を書きます（Raman Maker と同じ）。
+## 公開（Streamlit Cloud）
+
+XRD Maker・Raman Maker と同じ手順です。
+
+1. [share.streamlit.io](https://share.streamlit.io) に GitHub アカウントでログインし、「Create app」→「Deploy a public app from GitHub」を選びます。
+2. Repository に `A-Okawa/raman-map-maker`、Branch に `main`、Main file path に `app.py` を指定して Deploy します。
+3. パスワードを付ける場合は、アプリの Settings → Secrets に `password = "……"` を書きます。書かなければパスワードなしで開きます。
+4. フォントは `fonts/` の Liberation Sans・Liberation Serif（Arial・Times New Roman と字幅が同じ。SIL Open Font License 1.1、`fonts/OFL.txt`）を同梱しているので、`packages.txt` は不要です。
+
+`main` に push すると、公開中のアプリは自動で更新されます。アップロードした .wdf はサーバーのメモリ上で処理され、リポジトリには保存されません。
+
+## PC 版のセットアップ
+
+アプリのサイドバーの一番下「PC 版をダウンロード (ZIP)」か、`python build_bundle.py` で `Raman-Map-Maker-PC.zip` を作ります。ZIP に Python は入っていません（Python 3.10 以降、推奨 3.12）。
+
+| OS | 初回 | 2 回目以降 |
+| --- | --- | --- |
+| Windows | ZIP をすべて展開し、`setup_windows.bat` をダブルクリック | `launch_windows.bat` |
+| macOS | `setup_mac.command` を開く | `launch_mac.command` |
+| Linux | `bash setup_linux.sh` | `bash launch_linux.sh` |
+
+起動するとブラウザが自動で開きます。終了は、起動時に開いたウィンドウで Ctrl+C です。PC 版は `127.0.0.1` だけで待ち受けます。初回セットアップもオフラインで行う場合は、同じ OS・CPU・Python の PC で `python -m pip download --only-binary=:all: -r requirements.txt --dest wheelhouse` を実行し、できた `wheelhouse` フォルダを展開先に入れてから setup を実行します。
 
 ## 処理の流れ
 
@@ -35,20 +59,33 @@ Streamlit Community Cloud では、このフォルダを GitHub のリポジト�
 
 マップの点をクリックすると、その点のスペクトル・フィット・ベースライン・残差と各指標の判定が出ます。「次の不合格」「次の警告」で順に確認できます。
 
+## 論文用の図（「図と書き出し」タブ）
+
+- **内容と並べ方**：マップ（1 列平均のときは 1 本の帯）、深さプロファイル、またはその両方。両方のときは「縦（深さの軸を共有）」か「横並び」。縦では帯とプロファイルの深さの軸がそろいます。
+- **ラベル**：深さの軸、プロファイルの縦軸、カラーバー、マップの縦軸、パネル記号（a, b, …）を編集できます。書き方は Raman Maker・XRD Maker と同じで、`cm^{-1}`、`Yb_{2}Si_{2}O_{7}`、`<i>…</i>`、`<b>…</b>`（Ctrl+I / B / , / . のショートカットも同じ）。空欄にするとその文字を出しません。同梱フォントに日本語の字形はないので、図の文字は英数字で書きます（日本語が入ると警告が出ます）。
+- **範囲・目盛り・色**：深さ、シフト、色の範囲（自動または手入力）、目盛り間隔、カラーマップ。色の範囲が自動のとき、シフトは 0 を中心に対称（絶対値の 98 パーセンタイル、最小 ±0.5 cm⁻¹）です。
+- **見た目と配置**：プロファイルの色・マーカー・線の太さ、誤差棒、各点の値、基準領域の帯、表面の破線、枠、フォント、カラーバーの位置、帯の高さ、余白（mm）。初期値は 88 × 75 mm、Arial 7 pt、軸 0.5 pt、外向きの目盛りです。
+- **寸法**：書き出しは指定した幅 × 高さ（mm）のままで、切り詰めません。文字が図の外にはみ出すと、どの辺で何 mm はみ出しているかを警告します。2 次元のマップは 1 点が正方形になるように描き、縦並びで高さが足りないときは警告します。
+- **図の設定の保存**：「図の設定 (JSON)」で保存し、「保存した図の設定を開く」で読み込むと、同じ体裁の図を別のマップでも作れます（「設定 (JSON)」にも `figure` として入っています）。読み込むのは図の設定だけで、解析の設定（バンド・平均・表面・しきい値）は変わりません。
+
 ## 書き出し
 
 - 各点の結果（CSV）：全点。`ok`・`reason`・`warn`・`n_avg`（平均した本数）・`depth_um`・`shift` つき
 - 深さプロファイル（CSV）、レポート（TXT：設定・合否の内訳・警告）、設定（JSON）
-- 図（PDF・PNG 600 dpi・SVG）：マップ、プロファイル、または両方
+- 図（PDF・PNG 600 dpi・TIFF 600 dpi・SVG）：マップ（帯）、プロファイル、または両方。図の設定（JSON）
 - 選んだ点のスペクトル（CSV）：Raman Maker で描けます
 
 ## テスト
 
 ```
 python tests/test_core.py
+python tests/test_figure.py
+python tests/test_app.py
 ```
 
-答えのわかっている合成マップで、フィットの中心と標準誤差、平均、プロファイル、スパイク検出、ドリフト検出を確かめます。
+- `test_core.py`：答えのわかっている合成マップで、フィットの中心と標準誤差、平均、プロファイル、スパイク検出、ドリフト検出を確かめます。
+- `test_figure.py`：図のラベル・範囲・寸法・縦並びでの軸の一致・正方形の画素・不合格点を塗らないこと・はみ出しの検出を確かめます。
+- `test_app.py`：合成マップでアプリ全体を動かし（ブラウザなし）、平均の単位・内容・並べ方・言語の全組み合わせでエラーが出ないことと、図の設定が入力に従うことを確かめます。
 
 ## 注意
 
