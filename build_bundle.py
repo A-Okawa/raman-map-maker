@@ -11,7 +11,7 @@ import zipfile
 
 
 BUNDLE_FILES = (
-    "app.py", "requirements.txt", "rmap_core.py", "rmap_figure.py", "figure_style.py", "palettes.py", "rich_text.py", "colors.csv",
+    "app.py", "requirements.txt", "rmap_core.py", "rmap_figure.py", "rmap_qc.py", "figure_style.py", "palettes.py", "rich_text.py", "colors.csv",
     "fonts/LiberationSans-Regular.ttf", "fonts/LiberationSans-Bold.ttf",
     "fonts/LiberationSans-Italic.ttf", "fonts/LiberationSans-BoldItalic.ttf",
     "fonts/LiberationSerif-Regular.ttf", "fonts/LiberationSerif-Bold.ttf",

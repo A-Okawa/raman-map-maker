@@ -20,7 +20,7 @@ from scipy import stats
 from scipy.ndimage import median_filter
 from scipy.optimize import curve_fit
 
-CORE_VERSION = "0.2.0"
+CORE_VERSION = "0.4.0"
 
 # ----------------------------------------------------------------------------------------- defaults
 BAND_PRESETS = {
@@ -37,10 +37,64 @@ QC_DEFAULTS = {
     "edge_margin": 3.0,     # cm-1, centre must stay this far inside the window
     "argmax_diff_max": 1.5,  # cm-1 beyond half a channel: fitted centre vs highest point (warning only)
 }
+# Limits on the band width that were checked against measured data: only the SiC TO band (point measurements, 2026-10/11).
+# For any other band the width limits are derived from the window and the channel width and are provisional.
+VALIDATED_BANDS = ("SiC TO (770-822)",)
+CHECK_BAND_FWHM = (3.0, 40.0)     # cm-1, width limits used for the drift-check band (other limits as for the main band)
+SPIKE_DEFAULTS = {
+    "threshold": 8.0,             # x local noise: height above the channels two steps away
+    "sharpness": 0.85,            # that drop must exceed this part of the height above the local background
+    "noise_window_channels": 41,
+    "repair": "flagged channels and their two direct neighbours are replaced by linear interpolation from the nearest unflagged channels",
+}
+FIT_DETAILS = {
+    "model": "y = height / (1 + ((x - centre) / hwhm)^2) + b0 + b1 * (x - x_mid)",
+    "method": "non-linear least squares, scipy.optimize.curve_fit, method 'trf', equal weights, maxfev 4000",
+    "start": "centre = highest point in the window; hwhm = 5 cm-1; height = highest point - median of the window ends; b0 = that median; b1 = 0",
+    "bounds": "centre within the window; hwhm from 0.75 channel to the window width; height from 0 to 10 x (max - min) + start height; baseline free",
+    "standard_error": "square root of the diagonal of the covariance scaled by the residual variance (absolute_sigma = False)",
+}
+
+
+def qc_defaults_for(band: str, lo: float, hi: float, channel: float) -> tuple[dict, bool]:
+    """Pass/fail limits to start from for a band, and whether they are provisional.
+
+    The validated band keeps QC_DEFAULTS. For any other band only the width limits differ:
+    FWHM from 2 channels to half the window. These are not validated against data.
+    """
+    if band in VALIDATED_BANDS:
+        return dict(QC_DEFAULTS), False
+    q = dict(QC_DEFAULTS)
+    q["fwhm_min"] = round(2.0 * float(channel), 2)
+    q["fwhm_max"] = round(0.5 * (float(hi) - float(lo)), 2)
+    return q, True
+
+
+def library_versions() -> dict:
+    import platform
+    import scipy
+    out = {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__, "pandas": pd.__version__}
+    for name in ("matplotlib", "streamlit", "plotly"):
+        try:
+            out[name] = __import__(name).__version__
+        except Exception:
+            out[name] = "not installed"
+    try:
+        from importlib.metadata import version
+        out["renishawWiRE"] = version("renishawWiRE")
+    except Exception:
+        out["renishawWiRE"] = "unknown"
+    return out
+
+
 WARN_DEFAULTS = {
     "matrix_drift": 0.5,    # cm-1, change of the check band over the acquisition
     "method_spread": 0.3,   # cm-1, change of the shift when the fit recipe is varied
     "pass_rate_low": 0.5,   # fraction of pixels that pass
+    "ref_n_fail": 2,        # passing spectra in the reference region: fewer -> no shift with an error
+    "ref_n_warn": 10,       # fewer -> the shifts are not reliable
+    "argmax_fraction": 0.05,  # part of the passing spectra whose centre is far from the highest point
+    "drift_n_min": 10,      # passing spectra of the check band needed to judge drift
 }
 REASONS = ("no_fit", "low_snr", "se_large", "fwhm_out", "edge", "spike")
 REASON_LABELS = {
@@ -164,11 +218,27 @@ def read_wdf(data: bytes, filename: str = "map.wdf") -> RamanMap:
     ys, row, step_y = _unique_positions(ypos)
     if len(xs) * len(ys) < count:
         raise MapReadError("位置座標が格子になっていません。 / Stage positions do not form a grid.")
+    meta.update(input_checks(x, spectra, col, row, xpos, ypos))
     meta.update(n_columns=len(xs), n_rows=len(ys), step_x_um=round(step_x, 4), step_y_um=round(step_y, 4),
                 channel_cm1=round(float(np.median(np.diff(x))), 3), complete=bool(count == len(xs) * len(ys)),
                 x_range=[round(float(x[0]), 1), round(float(x[-1]), 1)])
     return RamanMap(x=x, spectra=spectra, xpos=xpos, ypos=ypos, col=col, row=row, xs=xs, ys=ys,
                     step_x=step_x, step_y=step_y, meta=meta)
+
+
+def input_checks(x, spectra, col, row, xpos, ypos, limit: int = 20) -> dict:
+    """Facts about the input that the QC report judges. Nothing is changed or removed here."""
+    bad = ~np.isfinite(np.asarray(spectra, float)).all(axis=1)
+    cell = np.asarray(row, int) * (int(np.max(col)) + 1) + np.asarray(col, int)
+    _, first, counts = np.unique(cell, return_index=True, return_counts=True)
+    dup_cells = first[counts > 1]
+    return {
+        "n_nonfinite_spectra": int(bad.sum()),
+        "nonfinite_spectra": [int(i) for i in np.flatnonzero(bad)[:limit]],
+        "n_duplicate_positions": int((counts - 1).sum()),
+        "duplicate_positions": [[round(float(xpos[i]), 3), round(float(ypos[i]), 3)] for i in dup_cells[:limit]],
+        "x_finite_ascending": bool(np.all(np.isfinite(x)) and np.all(np.diff(x) > 0)),
+    }
 
 
 # ----------------------------------------------------------------------------------------- binning
@@ -258,6 +328,24 @@ def repair_spikes(spectra: np.ndarray, mask: np.ndarray) -> np.ndarray:
             continue
         out[i, bad] = np.interp(idx[bad], idx[~bad], out[i, ~bad])
     return out
+
+
+def spike_table(rmap: RamanMap, mask: np.ndarray, lo: float, hi: float, repaired: np.ndarray | None = None) -> pd.DataFrame:
+    """One row per channel that spike removal touches: the flagged channels and their direct neighbours.
+
+    'measured' is the value in the file; 'used' is the value the analysis used (equal to 'measured'
+    when spikes are not removed, i.e. repaired is None).
+    """
+    wide = mask.copy()
+    wide[:, 1:] |= mask[:, :-1]
+    wide[:, :-1] |= mask[:, 1:]
+    pix, ch = np.nonzero(wide)
+    used = rmap.spectra if repaired is None else repaired
+    return pd.DataFrame({
+        "pixel": pix, "col": rmap.col[pix], "row": rmap.row[pix], "x_um": rmap.xpos[pix], "y_um": rmap.ypos[pix],
+        "channel": ch, "raman_shift_cm1": rmap.x[ch], "flagged": mask[pix, ch], "in_fit_window": (rmap.x[ch] >= lo) & (rmap.x[ch] <= hi),
+        "measured": rmap.spectra[pix, ch], "used": used[pix, ch], "replaced": repaired is not None,
+    })
 
 
 # ----------------------------------------------------------------------------------------- fitting
@@ -499,7 +587,7 @@ def drift_check(judged_check: pd.DataFrame) -> dict:
     """
     d = judged_check[judged_check["ok"]]
     out = dict(n=len(d), change=np.nan, change_ci95=np.nan, p=np.nan, sd=np.nan)
-    if len(d) < 10:
+    if len(d) < WARN_DEFAULTS["drift_n_min"]:
         return out
     r = stats.linregress(d["acq"].to_numpy(float), d["centre"].to_numpy(float))
     span = float(judged_check["acq"].max() - judged_check["acq"].min())
@@ -566,8 +654,8 @@ def build_warnings(judged: pd.DataFrame, drift: dict | None, method: pd.DataFram
     if rate < w["pass_rate_low"]:
         out.append(("warning", f"合格したのは {rate:.0%} の点だけです。バンドのない点が多いか、窓・しきい値が合っていません。",
                     f"Only {rate:.0%} of the pixels pass. Many pixels have no band, or the window/limits do not suit the data."))
-    n_arg = int((judged["warn"] == "argmax_diff").sum())
-    if n_arg > 0.05 * max(int(judged["ok"].sum()), 1):
+    n_arg = int(judged["warn"].astype(str).str.contains("argmax_diff").sum())
+    if n_arg > w["argmax_fraction"] * max(int(judged["ok"].sum()), 1):
         out.append(("warning", f"合格点のうち {n_arg} 点で、フィットの中心と最大強度の位置が離れています。肩や 2 本目のピークを確認してください。",
                     f"In {n_arg} passing pixels the fitted centre is far from the highest point. Check for a shoulder or a second peak."))
     if drift and np.isfinite(drift.get("change", np.nan)) and abs(drift["change"]) >= w["matrix_drift"]:
@@ -585,8 +673,11 @@ def build_warnings(judged: pd.DataFrame, drift: dict | None, method: pd.DataFram
             out.append(("warning", f"フィット条件を変えるとシフトが最大 {worst:.2f} cm⁻¹ 変わります。",
                         f"The shift changes by up to {worst:.2f} cm⁻¹ when the fit recipe is varied."))
     if info is not None:
-        if info.get("ref_n", 0) < 10:
-            out.append(("error", f"基準領域の合格点が {info.get('ref_n', 0)} 点しかありません。シフトは信頼できません。",
+        if info.get("ref_n", 0) < w["ref_n_fail"]:
+            out.append(("error", f"基準領域の合格点が {info.get('ref_n', 0)} 点です。基準のばらつきがわからないので、シフトとその誤差を求められません。",
+                        f"{info.get('ref_n', 0)} passing pixels in the reference region. Its spread is unknown, so the shift and its error cannot be given."))
+        elif info.get("ref_n", 0) < w["ref_n_warn"]:
+            out.append(("warning", f"基準領域の合格点が {info.get('ref_n', 0)} 点しかありません。シフトは信頼できません。",
                         f"Only {info.get('ref_n', 0)} passing pixels in the reference region. The shifts are not reliable."))
     return out
 

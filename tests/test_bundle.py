@@ -14,7 +14,7 @@ def test_bundle_is_complete():
     names = set(zipfile.ZipFile(io.BytesIO(create_bundle_bytes())).namelist())
     assert names == {f"{BUNDLE_ROOT}/{n}" for n in BUNDLE_FILES} | {f"{BUNDLE_ROOT}/BUNDLE_MANIFEST.json"}
     local = {f[:-3] for f in os.listdir(ROOT) if f.endswith(".py")}
-    for source in ("app.py", "rmap_core.py", "rmap_figure.py", "figure_style.py"):
+    for source in ("app.py", "rmap_core.py", "rmap_figure.py", "rmap_qc.py", "figure_style.py"):
         text = open(os.path.join(ROOT, source), encoding="utf8").read()
         for module in re.findall(r"^\s*(?:import|from)\s+([A-Za-z_][\w]*)", text, flags=re.M):
             if module in local:

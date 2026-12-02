@@ -8,7 +8,7 @@ import hashlib
 import inspect
 import json
 import os
-from datetime import date
+from datetime import datetime
 
 import matplotlib
 matplotlib.use("Agg")
@@ -20,9 +20,10 @@ from plotly.subplots import make_subplots
 
 import rmap_core as rc
 import rmap_figure as rf
+import rmap_qc as rq
 from figure_style import export_figure, register_bundled_fonts
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 LAST_UPDATED = "2026-11-27"
 FAIL_GREY = "#C8C8C8"
 INK = "#1a1a1a"
@@ -215,17 +216,32 @@ st.sidebar.number_input(ui("基準領域：この深さより内側 (µm)", "Ref
 ref_from = float(st.session_state["ref_from"])
 
 # ============================================================================== sidebar: QC limits
+qc_start, limits_provisional = rc.qc_defaults_for(preset, float(lo), float(hi), meta["channel_cm1"])
+band_key = f"{preset}_{lo:g}_{hi:g}"      # the width limits start from the band's own defaults
 with st.sidebar.expander(ui("⑤ 合否のしきい値", "⑤ Pass/fail limits")):
     qc = {
         "se_max": st.number_input(ui("中心の標準誤差 ≤ (cm⁻¹)", "Standard error of centre ≤ (cm⁻¹)"), 0.05, 5.0, rc.QC_DEFAULTS["se_max"], 0.05, key="q_se"),
         "snr_min": st.number_input(ui("S/N ≥", "S/N ≥"), 1.0, 100.0, rc.QC_DEFAULTS["snr_min"], 0.5, key="q_snr"),
-        "fwhm_min": st.number_input(ui("半値幅 ≥ (cm⁻¹)", "FWHM ≥ (cm⁻¹)"), 0.5, 100.0, rc.QC_DEFAULTS["fwhm_min"], 0.5, key="q_fmin"),
-        "fwhm_max": st.number_input(ui("半値幅 ≤ (cm⁻¹)", "FWHM ≤ (cm⁻¹)"), 1.0, 200.0, rc.QC_DEFAULTS["fwhm_max"], 0.5, key="q_fmax"),
+        "fwhm_min": st.number_input(ui("半値幅 ≥ (cm⁻¹)", "FWHM ≥ (cm⁻¹)"), 0.1, 100.0, float(min(max(qc_start["fwhm_min"], 0.1), 100.0)), 0.5, key=f"q_fmin_{band_key}"),
+        "fwhm_max": st.number_input(ui("半値幅 ≤ (cm⁻¹)", "FWHM ≤ (cm⁻¹)"), 1.0, 500.0, float(min(max(qc_start["fwhm_max"], 1.0), 500.0)), 0.5, key=f"q_fmax_{band_key}"),
         "edge_margin": st.number_input(ui("窓の端からの余裕 (cm⁻¹)", "Margin from window edge (cm⁻¹)"), 0.0, 20.0, rc.QC_DEFAULTS["edge_margin"], 0.5, key="q_edge"),
         "argmax_diff_max": st.number_input(ui("警告：中心と最大点の差 > (cm⁻¹)", "Warn: centre vs highest point > (cm⁻¹)"), 0.1, 20.0, rc.QC_DEFAULTS["argmax_diff_max"], 0.1, key="q_arg"),
     }
-    st.caption(ui("初期値は点測定の検証で使った値です。S/N = フィットの高さ ÷ 残差の標準偏差。",
-                  "Defaults are those used for the point measurements. S/N = fitted height ÷ SD of the residual."))
+    if limits_provisional:
+        st.caption(ui("このバンドの半値幅の初期値は暫定です（下限 2 チャンネル、上限 窓幅の半分）。測定データで確かめた値ではありません。ほかの初期値は SiC TO の点測定で使った値です。S/N = フィットの高さ ÷ 残差の標準偏差。",
+                      "For this band the width limits are provisional (2 channels to half the window); they were not checked against data. The other defaults are those used for the SiC TO point measurements. S/N = fitted height ÷ SD of the residual."))
+    else:
+        st.caption(ui("初期値は点測定の検証で使った値です。S/N = フィットの高さ ÷ 残差の標準偏差。",
+                      "Defaults are those used for the point measurements. S/N = fitted height ÷ SD of the residual."))
+    st.markdown(ui("**マップ全体の警告の目安（暫定値）**", "**Map-level warning levels (provisional)**"))
+    warn_set = {
+        "pass_rate_low": st.number_input(ui("合格率 ≥ (%)", "Pass rate ≥ (%)"), 0.0, 100.0, 100 * rc.WARN_DEFAULTS["pass_rate_low"], 5.0, key="w_rate") / 100.0,
+        "matrix_drift": st.number_input(ui("確認用バンドの変化 < (cm⁻¹)", "Change of the check band < (cm⁻¹)"), 0.05, 10.0, rc.WARN_DEFAULTS["matrix_drift"], 0.05, key="w_drift"),
+        "method_spread": st.number_input(ui("フィット条件による差 ≤ (cm⁻¹)", "Difference between fit recipes ≤ (cm⁻¹)"), 0.05, 10.0, rc.WARN_DEFAULTS["method_spread"], 0.05, key="w_method"),
+        "ref_n_warn": int(st.number_input(ui("基準領域の合格点 ≥", "Passing points in the reference region ≥"), 2, 1000, rc.WARN_DEFAULTS["ref_n_warn"], 1, key="w_refn")),
+    }
+    st.caption(ui("これらは経験的な目安で、確立した基準ではありません。変更した値は設定 JSON と QC レポートに記録されます。",
+                  "These are rules of thumb, not established criteria. Changed values are recorded in the settings JSON and the QC report."))
     check_name = st.selectbox(ui("ドリフト確認用のバンド", "Band for the drift check"), [k for k in rc.BAND_PRESETS if k != preset], key="check_band",
                               index=min(1, len(rc.BAND_PRESETS) - 2) if preset.startswith("SiC") else 0)
 
@@ -239,14 +255,28 @@ st.session_state.setdefault("win_to", 10.0)
 # check band: same binning, own window
 c_lo, c_hi = rc.BAND_PRESETS[check_name]
 _, cfits, _ = fit_band(rmap, spikes, digest, float(c_lo), float(c_hi), bx, by, repair)
-cjudged = rc.judge(cfits, c_lo, c_hi, {**qc, "fwhm_min": 3.0, "fwhm_max": 40.0}, channel=meta["channel_cm1"])
+cjudged = rc.judge(cfits, c_lo, c_hi, {**qc, "fwhm_min": rc.CHECK_BAND_FWHM[0], "fwhm_max": rc.CHECK_BAND_FWHM[1]}, channel=meta["channel_cm1"])
 drift = rc.drift_check(cjudged)
 drift["order_vs_depth"] = rc.order_vs_depth(binned, axis)
 
 win_to = float(st.session_state["win_to"])
 method_key = (float(lo), float(hi), axis, surface, direction, ref_from, 0.0, win_to, bx, by, repair, tuple(sorted(qc.items())))
 method = st.session_state.get("_method") if st.session_state.get("_method_key") == method_key else None
-warnings = rc.build_warnings(judged, drift, method, info, binned.meta)
+method_auto = False
+if method is None and mode == "line" and int(judged["ok"].sum()) > 0:
+    # line averaging gives a few tens of spectra, so the fit-recipe check costs little: run it without being asked
+    method = run_method_check(binned, judged, digest, method_key)
+    st.session_state["_method"], st.session_state["_method_key"] = method, method_key
+    method_auto = True
+warnings = rc.build_warnings(judged, drift, method, info, binned.meta, warn_set)
+
+limits_changed = any(abs(float(qc[k]) - float(qc_start[k])) > 1e-9 for k in qc_start) or any(
+    abs(float(warn_set[k]) - float(rc.WARN_DEFAULTS[k])) > 1e-9 for k in warn_set)
+spike_flag = np.zeros(len(judged), bool) if bflag is None else np.asarray(bflag, bool)
+spike_info = dict(n_channels=int(spikes.sum()), n_spectra=int(spikes.any(axis=1).sum()), n_fitted_in_window=int(spike_flag.sum()),
+                  n_passing_in_window=int((spike_flag & judged["ok"].to_numpy()).sum()), repaired=bool(repair))
+qc_items = rq.build(binned.meta, judged, info, drift, method, spike_info, preset, check_name, limits_provisional, limits_changed, warn_set)
+qc_overall = rq.overall(qc_items)
 
 
 # ============================================================================== helpers for the map
@@ -294,6 +324,41 @@ m3.metric(ui(f"深さ 0–{win_to:g} µm の平均シフト", f"Mean shift, dept
 m4.metric(ui("警告", "Warnings"), str(len(warnings)))
 for level, ja, en in warnings:
     (st.error if level == "error" else st.warning)(en if EN else ja)
+
+QC_TEXT = {
+    rq.PASS: ui("必須の確認項目はすべて基準を満たしています。", "Every required check meets its criterion."),
+    rq.CAUTION: ui("注意事項があります。数値は使えますが、内容を確認してください。", "There are points to be aware of. The numbers can be used; read the notes."),
+    rq.WARNING: ui("数値を使う前に、確認または再解析が必要です。", "Check or re-analyse before the numbers are used."),
+    rq.FAIL: ui("品質基準を満たしていません。この数値は使えません。", "The quality criteria are not met. Do not use these numbers."),
+    rq.NOT_EVALUATED: ui("必須の確認項目に未評価のものがあります。合格とは判定できません。", "A required check has not been evaluated. The result cannot be called a pass."),
+}
+auto_steps = [
+    ui(f"スパイク：{spike_info['n_channels']} チャンネル（{spike_info['n_spectra']} 本）を検出。" + ("補間で置き換えました（一覧は「図と書き出し」の CSV）。" if repair else "置き換えていません（窓内にある点は不合格）。"),
+       f"Spikes: {spike_info['n_channels']} channels in {spike_info['n_spectra']} spectra found; " + ("replaced by interpolation (list: CSV under 'Figure and export')." if repair else "not replaced (points with one in the window fail).")),
+    ui(f"平均：{mode}（1 本あたり {int(binned.n_avg.min())}–{int(binned.n_avg.max())} 本を平均）。{len(judged)} 本をフィット。",
+       f"Averaging: {mode} ({int(binned.n_avg.min())}–{int(binned.n_avg.max())} measured spectra per fitted spectrum); {len(judged)} spectra fitted."),
+    ui(f"表面の位置：自動推定 {geom['surface_um']:.2f} µm、採用値 {surface:.2f} µm" + ("（自動推定のまま）。" if abs(surface - geom["surface_um"]) < 1e-6 else "（手で変更）。"),
+       f"Surface position: automatic guess {geom['surface_um']:.2f} µm, used {surface:.2f} µm" + (" (the guess, unchanged)." if abs(surface - geom["surface_um"]) < 1e-6 else " (changed by hand).")),
+    ui(f"基準領域：深さ {ref_from:g} µm 以上（初期値は最大深さの 0.6 倍）。", f"Reference region: depth ≥ {ref_from:g} µm (default: 0.6 × the largest depth)."),
+    ui("不合格の点は平均から外していますが、削除はしていません（各点の CSV に理由つきで残ります）。ベースライン補正・平滑化・正規化・ドリフト補正はしていません。",
+       "Failed points are left out of the means but not deleted (they stay in the per-point CSV with their reason). No baseline subtraction, smoothing, normalisation or drift correction is applied."),
+]
+if method_auto or (method is not None and mode == "line"):
+    auto_steps.append(ui("フィット条件の確認：1 列平均では自動で実行しています。", "Fit-recipe check: run automatically with line averaging."))
+with st.expander(f"QC Report — {qc_overall}", expanded=False):
+    {rq.PASS: st.success, rq.CAUTION: st.info, rq.WARNING: st.warning, rq.FAIL: st.error, rq.NOT_EVALUATED: st.info}[qc_overall](
+        ui(f"総合評価：{qc_overall}。", f"Overall: {qc_overall}. ") + QC_TEXT[qc_overall])
+    st.dataframe(rq.table(qc_items, EN), hide_index=True, **WIDE_TABLE)
+    not_eval = [i["name_en" if EN else "name_ja"] for i in qc_items if i["grade"] == rq.NOT_EVALUATED]
+    st.markdown(ui("**未評価の項目**：", "**Not evaluated**: ") + (ui("、", ", ").join(not_eval) if not_eval else ui("なし", "none")))
+    st.markdown(ui("**実施した自動処理**", "**Automatic steps**") + "\n" + "\n".join(f"- {t}" for t in auto_steps))
+    qc_details = [(i["name_en" if EN else "name_ja"], d) for i in qc_items for d in i["details"] if d]
+    if qc_details:
+        st.markdown(ui("**詳細**", "**Details**") + "\n" + "\n".join(f"- {n}: {d}" for n, d in qc_details))
+    st.caption(ui("総合評価は、いちばん悪い項目で決まります（良い項目で相殺しません）。「暫定」と書いた基準は経験的な目安で、サイドバーの ⑤ で変更できます。"
+                  "この評価は解析の正常終了ではなく、結果の品質についてのものです。校正（標準試料での波数の確認）は、このファイルからは評価できません。",
+                  "The overall grade is that of the worst check (good checks do not offset it). Criteria marked 'provisional' are rules of thumb and can be changed under ⑤ in the sidebar. "
+                  "The grade is about the quality of the result, not about the run finishing. Calibration (wavenumber check on a standard) cannot be judged from this file."))
 
 tab_map, tab_qc, tab_prof, tab_out = st.tabs([ui("マップと確認", "Map and check"), ui("エラーの指標", "Error indicators"),
                                               ui("深さプロファイル", "Depth profile"), ui("図と書き出し", "Figure and export")])
@@ -499,8 +564,8 @@ with tab_qc:
     c1.plotly_chart(dfig, key="drift", config={"displayModeBar": False}, **WIDE_CHART)
     if np.isfinite(drift.get("change", np.nan)):
         c2.metric(ui("最初から最後までの変化", "Change from first to last spectrum"), f"{drift['change']:+.2f} cm⁻¹", f"± {drift['change_ci95']:.2f} (95% CI)", **NO_ARROW)
-        c2.caption(ui(f"合格 {drift['n']} 点、ばらつき（SD）{drift['sd']:.2f} cm⁻¹。警告の目安は ±{rc.WARN_DEFAULTS['matrix_drift']} cm⁻¹。",
-                      f"{drift['n']} passing points, scatter (SD) {drift['sd']:.2f} cm⁻¹. Warning level: ±{rc.WARN_DEFAULTS['matrix_drift']} cm⁻¹."))
+        c2.caption(ui(f"合格 {drift['n']} 点、ばらつき（SD）{drift['sd']:.2f} cm⁻¹。警告の目安は ±{warn_set['matrix_drift']:g} cm⁻¹。",
+                      f"{drift['n']} passing points, scatter (SD) {drift['sd']:.2f} cm⁻¹. Warning level: ±{warn_set['matrix_drift']:g} cm⁻¹."))
         if drift["order_vs_depth"] > 0.9:
             c2.info(ui("このマップは深さの順に測られています。測定中のドリフトと、深さによる本当の変化は、このマップだけでは区別できません。区別するには、表面に平行な方向を先に走査するか、as-sintered 断面を同じ条件で測ります。",
                        "This map was measured in order of depth. Drift during the measurement and a real change with depth cannot be separated from this map alone. To separate them, scan parallel to the surface first, or map an as-sintered cross-section under the same conditions."))
@@ -508,8 +573,8 @@ with tab_qc:
         c2.info(ui("確認用バンドの合格点が少なく、判定できません。", "Too few passing points of the check band to judge."))
 
     st.subheader(ui("4. フィット条件を変えたときの差", "4. Sensitivity to the fit recipe"))
-    st.caption(ui(f"合格点を、窓・関数・ベースラインを変えてフィットし直し、深さ 0–{win_to:g} µm の平均シフトを比べます。差が {rc.WARN_DEFAULTS['method_spread']} cm⁻¹ を超えると警告します。",
-                  f"Refits the passing points with a different window, profile and baseline and compares the mean shift at depth 0–{win_to:g} µm. A difference above {rc.WARN_DEFAULTS['method_spread']} cm⁻¹ raises a warning."))
+    st.caption(ui(f"合格点を、窓・関数・ベースラインを変えてフィットし直し、深さ 0–{win_to:g} µm の平均シフトを比べます。差が {warn_set['method_spread']:g} cm⁻¹ を超えると警告します。1 列平均のときは自動で実行します。",
+                  f"Refits the passing points with a different window, profile and baseline and compares the mean shift at depth 0–{win_to:g} µm. A difference above {warn_set['method_spread']:g} cm⁻¹ raises a warning. With line averaging it runs automatically."))
     if st.button(ui("計算する", "Run"), key="run_method"):
         with st.spinner(ui("フィットし直しています…", "Refitting…")):
             st.session_state["_method"] = run_method_check(binned, judged, digest, method_key)
@@ -718,12 +783,22 @@ with tab_out:
                   "State the averaging unit, the number of passing points and the meaning of the error bars in the caption (see the report below)."))
 
     st.subheader(ui("データと記録", "Data and record"))
+    run_time = datetime.now().astimezone().isoformat(timespec="seconds")
     settings = rc.settings_dict(app_version=APP_VERSION, file=name, sha1_16=digest, band=preset, window=[float(lo), float(hi)], spikes_removed=bool(repair),
                                 fit="Lorentzian + linear baseline, least squares (SciPy curve_fit, trf), equal weights",
                                 averaging=dict(mode=mode, columns_per_bin=bx, rows_per_bin=by), depth_axis=axis, surface_side="low" if direction == 1 else "high",
                                 surface_um=surface, surface_guess_um=geom["surface_um"], reference_from_um=ref_from, qc=qc, check_band=check_name,
-                                window_mean_to_um=win_to, map=meta, figure=fig_opts)
-    lines = [f"Raman Map Maker {APP_VERSION} (core {rc.CORE_VERSION})  {date.today().isoformat()}", f"file: {name}  (sha1 {digest})",
+                                window_mean_to_um=win_to, map=meta, figure=fig_opts,
+                                created=run_time, sha256=hashlib.sha256(data).hexdigest(), n_measured_spectra=int(rmap.n), n_fitted_spectra=int(len(judged)),
+                                n_passing_spectra=int(judged["ok"].sum()), libraries=rc.library_versions(), fit_details=rc.FIT_DETAILS,
+                                spike_detection={**rc.SPIKE_DEFAULTS, "channels_found": spike_info["n_channels"], "spectra_with_spike": spike_info["n_spectra"]},
+                                qc_limits_start=qc_start, qc_limits_provisional=bool(limits_provisional), qc_limits_changed=bool(limits_changed),
+                                warning_levels={**rc.WARN_DEFAULTS, **warn_set}, check_band_fwhm_limits=list(rc.CHECK_BAND_FWHM),
+                                reference_default="0.6 x largest depth", fit_recipe_check="automatic (line averaging)" if mode == "line" else ("run by the user" if method is not None else "not run"),
+                                random_numbers="none used", automatic_steps=[t for t in auto_steps],
+                                qc_report=dict(overall=qc_overall, items=qc_items))
+    lines = [f"Raman Map Maker {APP_VERSION} (core {rc.CORE_VERSION})  {run_time}", f"file: {name}  (sha1 {digest})",
+             f"OVERALL QC GRADE: {qc_overall}" + ("" if qc_overall in (rq.PASS, rq.CAUTION) else "   <-- read the QC report below before using any number"),
              f"map: {meta['n_columns']} x {meta['n_rows']} points, step {meta['step_x_um']:g} x {meta['step_y_um']:g} um, {meta['scan_type']}, laser {meta['laser_nm']:.1f} nm, "
              f"{meta['channel_cm1']:.2f} cm-1 per channel, {meta['software']}",
              f"band: {preset}, window {lo:g}-{hi:g} cm-1; fit: Lorentzian + linear baseline (least squares, equal weights)",
@@ -742,6 +817,14 @@ with tab_out:
     else:
         lines += ["", "fit recipe check: not run"]
     lines += ["", "warnings:"] + ([f"  - {en}" for _, _, en in warnings] or ["  none"])
+    lines += [""] + rq.report_lines(qc_items)
+    lines += ["", "warning levels (provisional): " + ", ".join(f"{k} = {v:g}" for k, v in {**rc.WARN_DEFAULTS, **warn_set}.items()),
+              f"width limits of this band: {'provisional (2 channels to half the window)' if limits_provisional else 'as validated for the SiC TO point measurements'}"
+              + ("; limits changed by hand" if limits_changed else ""),
+              f"check band width limits: {rc.CHECK_BAND_FWHM[0]:g}-{rc.CHECK_BAND_FWHM[1]:g} cm-1",
+              "fit: " + "; ".join(f"{k}: {v}" for k, v in rc.FIT_DETAILS.items()),
+              f"spike detection: threshold {rc.SPIKE_DEFAULTS['threshold']:g} x local noise, sharpness {rc.SPIKE_DEFAULTS['sharpness']:g}; {rc.SPIKE_DEFAULTS['repair']}",
+              "random numbers: none used", "libraries: " + ", ".join(f"{k} {v}" for k, v in rc.library_versions().items())]
     report = "\n".join(lines) + "\n"
     e1, e2, e3, e4 = st.columns(4)
     e1.download_button(ui("各点の結果 (CSV)", "Per-point results (CSV)"), rc.to_csv_bytes(judged.round(5)), file_name=f"{stem}_points.csv", mime="text/csv", **WIDE_DOWNLOAD)
@@ -749,6 +832,19 @@ with tab_out:
     e3.download_button(ui("レポート (TXT)", "Report (TXT)"), report.encode("utf-8"), file_name=f"{stem}_report.txt", mime="text/plain", **WIDE_DOWNLOAD)
     e4.download_button(ui("設定 (JSON)", "Settings (JSON)"), rc.to_json_bytes(settings), file_name=f"{stem}_settings.json", mime="application/json", **WIDE_DOWNLOAD)
     st.caption(ui("各点の CSV には、不合格の点も理由つきですべて入っています（ok・reason・warn 列）。", "The per-point CSV contains every point, including the failed ones with their reason (columns ok, reason, warn)."))
+    spike_csv = rc.spike_table(rmap, spikes, float(lo), float(hi), rc.repair_spikes(rmap.spectra, spikes) if repair else None)
+    q1, q2, q3, _ = st.columns(4)
+    q1.download_button(ui("QC レポート (CSV)", "QC report (CSV)"), rc.to_csv_bytes(rq.export_table(qc_items)), file_name=f"{stem}_qc.csv", mime="text/csv", **WIDE_DOWNLOAD)
+    q2.download_button(ui("QC レポート (JSON)", "QC report (JSON)"),
+                       rc.to_json_bytes({"format": "raman-map-maker-qc", "app_version": APP_VERSION, "created": run_time, "file": name, "sha256": settings["sha256"],
+                                         "overall": qc_overall, "items": qc_items, "automatic_steps": auto_steps}),
+                       file_name=f"{stem}_qc.json", mime="application/json", **WIDE_DOWNLOAD)
+    q3.download_button(ui(f"スパイクの一覧 (CSV、{len(spike_csv)} 行)", f"Spike list (CSV, {len(spike_csv)} rows)"), rc.to_csv_bytes(spike_csv.round(5)),
+                       file_name=f"{stem}_spikes.csv", mime="text/csv", **WIDE_DOWNLOAD)
+    st.caption(ui(f"総合評価：{qc_overall}。" + ("" if qc_overall in (rq.PASS, rq.CAUTION) else "この状態の書き出しは診断用です。QC レポートを確認するまで、数値を結果として使わないでください。")
+                  + "スパイクの一覧は、検出したチャンネルとその両隣について、測定値と解析に使った値を並べたものです。",
+                  f"Overall grade: {qc_overall}. " + ("" if qc_overall in (rq.PASS, rq.CAUTION) else "Exports in this state are for diagnosis. Do not use the numbers as results until the QC report has been dealt with. ")
+                  + "The spike list gives the measured value and the value used in the analysis for every flagged channel and its two neighbours."))
     st.code(report, language="text")
 
 # ============================================================================== sidebar: PC version

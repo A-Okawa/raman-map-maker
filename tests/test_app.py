@@ -18,9 +18,10 @@ from test_core import synthetic
 
 
 def _fake_read(data, filename="map.wdf"):
-    m, _ = synthetic(nx=24, ny=12, noise=2.0, seed=11, shift_near=3.5, decay=6.0, empty_cols=2)
-    m.meta.update(file=filename, n_columns=24, n_rows=12, step_x_um=1.3, step_y_um=1.3, scan_type="StreamLine", laser_nm=532.0,
-                  software="test", x_range=[700.0, 998.2])
+    m, _ = synthetic(nx=40, ny=12, noise=2.0, seed=11, shift_near=3.5, decay=6.0, empty_cols=2)
+    m.meta.update(file=filename, n_columns=40, n_rows=12, step_x_um=1.3, step_y_um=1.3, scan_type="StreamLine", laser_nm=532.0,
+                  software="test", x_range=[700.0, 998.2], x_unit="1/cm")
+    m.meta.update(rc.input_checks(m.x, m.spectra, m.col, m.row, m.xpos, m.ypos))
     return m
 
 
@@ -101,6 +102,61 @@ def test_japanese_label_gives_a_warning_not_an_error():
     at.run()
     assert not at.exception, at.exception
     assert any("日本語" in w.value for w in at.warning)
+
+
+def _qc(at):
+    box = next(e for e in at.expander if e.label.startswith("QC Report"))
+    return box.label.split("— ")[1], box
+
+
+def test_qc_report_panel():
+    at = _app()
+    assert _qc(at)[1].dataframe[0].value.set_index("項目").loc["波数ドリフト（確認用バンド）", "判定"] == "NOT EVALUATED"    # the default check band is not in this map
+    assert _qc(at)[0] == "NOT EVALUATED"
+    _by_key(at.selectbox, "check_band").set_value("Yb2Si2O7 (905-940)")
+    at.run()
+    assert not at.exception, at.exception
+    grade, box = _qc(at)                                   # line averaging: the fit-recipe check runs by itself
+    table = box.dataframe[0].value
+    assert list(table.columns)[2] == "判定" and len(table) == 9
+    assert "NOT EVALUATED" not in set(table["判定"]), table[["項目", "判定"]]
+    assert grade in ("PASS", "CAUTION", "WARNING"), grade
+    assert grade == max(table["判定"], key=["PASS", "CAUTION", "WARNING", "FAIL"].index)        # the worst single grade
+
+    _by_key(at.radio, "mode").set_value("pixel")           # every point: the check is on request, so it is not evaluated
+    at.run()
+    assert not at.exception, at.exception
+    grade, box = _qc(at)
+    table = box.dataframe[0].value
+    row = table[table["項目"] == "フィット条件への依存"].iloc[0]
+    assert row["判定"] == "NOT EVALUATED" and grade in ("NOT EVALUATED", "WARNING", "FAIL") and grade != "PASS"
+
+    _by_key(at.radio, "mode").set_value("line")
+    at.run()
+    _by_key(at.number_input, "w_refn").set_value(1000)     # a warning level set by the user is used
+    at.run()
+    assert not at.exception, at.exception
+    grade, box = _qc(at)
+    table = box.dataframe[0].value
+    assert table[table["項目"] == "基準領域"].iloc[0]["判定"] == "WARNING" and grade == "WARNING"
+    assert table[table["項目"] == "合否のしきい値の根拠"].iloc[0]["判定"] == "CAUTION"            # changed by hand
+
+    _by_key(at.radio, "lang_radio").set_value("English")
+    at.run()
+    assert not at.exception, at.exception
+    assert list(_qc(at)[1].dataframe[0].value.columns)[2] == "Grade"
+
+
+def test_custom_band_gets_provisional_limits():
+    at = _app()
+    _by_key(at.selectbox, "preset").set_value("Yb2Si2O7 (905-940)")
+    at.run()
+    assert not at.exception, at.exception
+    fmin = next(w for w in at.number_input if str(w.key).startswith("q_fmin_"))
+    fmax = next(w for w in at.number_input if str(w.key).startswith("q_fmax_"))
+    assert abs(fmin.value - 3.6) < 1e-6 and abs(fmax.value - 17.5) < 1e-6          # 2 channels of 1.8 cm-1; half of the 35 cm-1 window
+    table = _qc(at)[1].dataframe[0].value
+    assert table[table["項目"] == "合否のしきい値の根拠"].iloc[0]["判定"] == "CAUTION"
 
 
 if __name__ == "__main__":
