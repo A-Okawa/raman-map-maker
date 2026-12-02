@@ -20,7 +20,7 @@ from scipy import stats
 from scipy.ndimage import median_filter
 from scipy.optimize import curve_fit
 
-CORE_VERSION = "0.4.0"
+CORE_VERSION = "0.5.0"
 
 # ----------------------------------------------------------------------------------------- defaults
 BAND_PRESETS = {
@@ -95,6 +95,7 @@ WARN_DEFAULTS = {
     "ref_n_warn": 10,       # fewer -> the shifts are not reliable
     "argmax_fraction": 0.05,  # part of the passing spectra whose centre is far from the highest point
     "drift_n_min": 10,      # passing spectra of the check band needed to judge drift
+    "resid_p": 0.05,        # one-sided p below which the residuals count as structured (conventional 5 % level)
 }
 REASONS = ("no_fit", "low_snr", "se_large", "fwhm_out", "edge", "spike")
 REASON_LABELS = {
@@ -361,7 +362,7 @@ def _lorentz_quad(x, c, w, h, b0, b1, b2, xm):
     return h / (1.0 + ((x - c) / w) ** 2) + b0 + b1 * (x - xm) + b2 * (x - xm) ** 2
 
 
-FIT_COLUMNS = ("centre", "se", "fwhm", "height", "base0", "base1", "resid_sd", "snr", "argmax", "argmax_diff", "r2")
+FIT_COLUMNS = ("centre", "se", "fwhm", "height", "base0", "base1", "resid_sd", "snr", "argmax", "argmax_diff", "r2", "resid_r1", "n_window")
 
 
 def fit_one(x: np.ndarray, y: np.ndarray, lo: float, hi: float, profile: str = "lorentz", baseline: str = "linear") -> dict:
@@ -399,9 +400,62 @@ def fit_one(x: np.ndarray, y: np.ndarray, lo: float, hi: float, profile: str = "
     sd = float(np.sqrt(np.sum(resid ** 2) / dof))
     se = float(np.sqrt(cov[0, 0])) if np.all(np.isfinite(cov)) and cov[0, 0] >= 0 else np.nan
     ss_tot = float(np.sum((yy - yy.mean()) ** 2))
+    ss_res = float(np.sum(resid ** 2))
+    out["resid_r1"] = float(np.sum(resid[1:] * resid[:-1]) / ss_res) if ss_res > 0 else np.nan      # diagnostic only; not used in the fit
+    out["n_window"] = float(len(xx))
     out.update(centre=float(p[0]), se=se, fwhm=float(2 * p[1]), height=float(p[2]), base0=float(p[3]), base1=float(p[4]),
                resid_sd=sd, snr=float(p[2] / sd) if sd > 0 else np.nan,
                argmax_diff=float(p[0] - xx[k]), r2=float(1 - np.sum(resid ** 2) / ss_tot) if ss_tot > 0 else np.nan)
+    return out
+
+
+RESIDUAL_CHECK = {"n_sim": 300, "seed": 20261202, "p_caution": 0.05, "quantile": 0.975}
+
+
+def residual_check(x: np.ndarray, judged: pd.DataFrame, lo: float, hi: float, n_sim: int | None = None, seed: int | None = None) -> dict:
+    """Do the residuals of the passing fits wave more than noise alone would make them?
+
+    r1 = correlation of each residual with its neighbour. A band the model does not describe
+    (a shoulder, a second band, a non-Lorentzian shape) leaves a wave in the residual and raises r1.
+    Fitting five parameters pulls r1 below zero even for a perfect model, so r1 is not compared
+    with zero but with simulated spectra: the fitted model of a typical passing spectrum (medians)
+    plus white Gaussian noise of the residual SD, fitted in the same way (fixed seed).
+
+    Map level: z = (mean r1 of the n passing spectra - simulated mean) / (simulated SD * sqrt(1/n + 1/n_sim)),
+    one-sided p from the normal distribution. Spectrum level: r1 above the simulated 97.5 % point.
+    Nothing is changed by this check.
+    """
+    n_sim = int(n_sim or RESIDUAL_CHECK["n_sim"])
+    seed = int(RESIDUAL_CHECK["seed"] if seed is None else seed)
+    out = dict(n=0, mean_r1=np.nan, null_mean=np.nan, null_sd=np.nan, null_q=np.nan, z=np.nan, p=np.nan, n_high=0, high=[],
+               n_sim=n_sim, n_sim_ok=0, seed=seed, n_window=0)
+    if "resid_r1" not in judged or not len(judged):
+        return out
+    ok = judged[judged["ok"] & np.isfinite(judged["resid_r1"])]
+    out["n"] = int(len(ok))
+    if not len(ok):
+        return out
+    med = ok[["centre", "fwhm", "height", "base0", "base1", "resid_sd"]].median()
+    if not (np.all(np.isfinite(med)) and med["resid_sd"] > 0):
+        return out
+    xm = 0.5 * (lo + hi)
+    x = np.asarray(x, float)
+    model = _lorentz(x, med["centre"], med["fwhm"] / 2, med["height"], med["base0"], med["base1"], xm)
+    rng = np.random.default_rng(seed)
+    sim = np.array([fit_one(x, model + rng.normal(0.0, med["resid_sd"], len(x)), lo, hi)["resid_r1"] for _ in range(n_sim)])
+    sim = sim[np.isfinite(sim)]
+    out["n_sim_ok"] = int(len(sim))
+    out["n_window"] = int(np.sum((x >= lo) & (x <= hi)))
+    if len(sim) < max(30, n_sim // 2):
+        return out
+    null_mean, null_sd = float(sim.mean()), float(sim.std(ddof=1))
+    q = float(np.quantile(sim, RESIDUAL_CHECK["quantile"]))
+    mean_r1 = float(ok["resid_r1"].mean())
+    # the simulated mean is itself uncertain (n_sim spectra), so both terms enter the standard error
+    z = (mean_r1 - null_mean) / (null_sd * np.sqrt(1.0 / len(ok) + 1.0 / len(sim))) if null_sd > 0 else np.nan
+    high = ok.index[ok["resid_r1"] > q]
+    out.update(mean_r1=mean_r1, null_mean=null_mean, null_sd=null_sd, null_q=q, z=float(z), p=float(stats.norm.sf(z)) if np.isfinite(z) else np.nan,
+               n_high=int(len(high)), high=[int(i) for i in high[:20]])
     return out
 
 

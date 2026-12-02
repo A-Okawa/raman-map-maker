@@ -23,7 +23,7 @@ import rmap_figure as rf
 import rmap_qc as rq
 from figure_style import export_figure, register_bundled_fonts
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 LAST_UPDATED = "2026-11-27"
 FAIL_GREY = "#C8C8C8"
 INK = "#1a1a1a"
@@ -96,6 +96,11 @@ def fit_band(_rmap, _spikes, digest: str, lo: float, hi: float, bx: int, by: int
     fits = rc.fit_map(binned, lo, hi, progress=lambda f: bar.progress(f, text=ui("フィット中…", "Fitting…")))
     bar.empty()
     return binned, fits, bflag
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def run_residual_check(_x, _judged, digest: str, key: tuple):
+    return rc.residual_check(_x, _judged, key[0], key[1])
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -239,6 +244,9 @@ with st.sidebar.expander(ui("⑤ 合否のしきい値", "⑤ Pass/fail limits")
         "matrix_drift": st.number_input(ui("確認用バンドの変化 < (cm⁻¹)", "Change of the check band < (cm⁻¹)"), 0.05, 10.0, rc.WARN_DEFAULTS["matrix_drift"], 0.05, key="w_drift"),
         "method_spread": st.number_input(ui("フィット条件による差 ≤ (cm⁻¹)", "Difference between fit recipes ≤ (cm⁻¹)"), 0.05, 10.0, rc.WARN_DEFAULTS["method_spread"], 0.05, key="w_method"),
         "ref_n_warn": int(st.number_input(ui("基準領域の合格点 ≥", "Passing points in the reference region ≥"), 2, 1000, rc.WARN_DEFAULTS["ref_n_warn"], 1, key="w_refn")),
+        "resid_p": st.number_input(ui("残差の構造：有意水準 p", "Residual structure: significance level p"), 0.001, 0.5, rc.WARN_DEFAULTS["resid_p"], 0.01, format="%.3f", key="w_residp",
+                                   help=ui("残差の隣接相関が、雑音だけの模擬スペクトルより高いかを片側検定します。p がこの値を下回ると CAUTION です。0.05 は慣例の水準です。",
+                                           "One-sided test of whether the residuals are more correlated than in simulated noise-only spectra. Below this p the item is CAUTION. 0.05 is the conventional level.")),
     }
     st.caption(ui("これらは経験的な目安で、確立した基準ではありません。変更した値は設定 JSON と QC レポートに記録されます。",
                   "These are rules of thumb, not established criteria. Changed values are recorded in the settings JSON and the QC report."))
@@ -275,7 +283,8 @@ limits_changed = any(abs(float(qc[k]) - float(qc_start[k])) > 1e-9 for k in qc_s
 spike_flag = np.zeros(len(judged), bool) if bflag is None else np.asarray(bflag, bool)
 spike_info = dict(n_channels=int(spikes.sum()), n_spectra=int(spikes.any(axis=1).sum()), n_fitted_in_window=int(spike_flag.sum()),
                   n_passing_in_window=int((spike_flag & judged["ok"].to_numpy()).sum()), repaired=bool(repair))
-qc_items = rq.build(binned.meta, judged, info, drift, method, spike_info, preset, check_name, limits_provisional, limits_changed, warn_set)
+resid = run_residual_check(binned.x, judged, digest, (float(lo), float(hi), bx, by, repair, tuple(sorted(qc.items())))) if int(judged["ok"].sum()) else None
+qc_items = rq.build(binned.meta, judged, info, drift, method, spike_info, preset, check_name, limits_provisional, limits_changed, warn_set, resid)
 qc_overall = rq.overall(qc_items)
 
 
@@ -343,6 +352,8 @@ auto_steps = [
     ui("不合格の点は平均から外していますが、削除はしていません（各点の CSV に理由つきで残ります）。ベースライン補正・平滑化・正規化・ドリフト補正はしていません。",
        "Failed points are left out of the means but not deleted (they stay in the per-point CSV with their reason). No baseline subtraction, smoothing, normalisation or drift correction is applied."),
 ]
+auto_steps.append(ui(f"残差の確認：合格点の中央値のフィットから模擬スペクトルを {rc.RESIDUAL_CHECK['n_sim']} 本作って比べています（乱数のシード {rc.RESIDUAL_CHECK['seed']}、解析の数値には使いません）。",
+                     f"Residual check: compared with {rc.RESIDUAL_CHECK['n_sim']} spectra simulated from the median passing fit (random seed {rc.RESIDUAL_CHECK['seed']}; not used for any reported number)."))
 if method_auto or (method is not None and mode == "line"):
     auto_steps.append(ui("フィット条件の確認：1 列平均では自動で実行しています。", "Fit-recipe check: run automatically with line averaging."))
 with st.expander(f"QC Report — {qc_overall}", expanded=False):
@@ -511,6 +522,7 @@ with tab_map:
                  ui(f"警告 > {qc['argmax_diff_max'] + 0.5 * meta['channel_cm1']:.1f}", f"warn > {qc['argmax_diff_max'] + 0.5 * meta['channel_cm1']:.1f}"), None),
             _row(ui("シフト (cm⁻¹)", "Shift (cm⁻¹)"), f"{r['shift']:+.3f}" if np.isfinite(r["shift"]) else "–", "", None),
             _row("R²", f"{r['r2']:.3f}" if np.isfinite(r["r2"]) else "–", "", None),
+            _row(ui("残差の隣接相関 r₁（参考）", "Residual neighbour correlation r₁ (reference)"), f"{r['resid_r1']:+.2f}" if np.isfinite(r.get("resid_r1", np.nan)) else "–", "", None),
         ]
         st.dataframe(pd.DataFrame(table), hide_index=True, **WIDE_TABLE)
         spec_csv = pd.DataFrame({"raman_shift_cm1": binned.x, "intensity_counts": y})
@@ -795,7 +807,9 @@ with tab_out:
                                 qc_limits_start=qc_start, qc_limits_provisional=bool(limits_provisional), qc_limits_changed=bool(limits_changed),
                                 warning_levels={**rc.WARN_DEFAULTS, **warn_set}, check_band_fwhm_limits=list(rc.CHECK_BAND_FWHM),
                                 reference_default="0.6 x largest depth", fit_recipe_check="automatic (line averaging)" if mode == "line" else ("run by the user" if method is not None else "not run"),
-                                random_numbers="none used", automatic_steps=[t for t in auto_steps],
+                                random_numbers=("none used in the fit or in any reported number; residual check: numpy default_rng, "
+                                                f"seed {rc.RESIDUAL_CHECK['seed']}, {rc.RESIDUAL_CHECK['n_sim']} simulated spectra"),
+                                residual_check=resid, automatic_steps=[t for t in auto_steps],
                                 qc_report=dict(overall=qc_overall, items=qc_items))
     lines = [f"Raman Map Maker {APP_VERSION} (core {rc.CORE_VERSION})  {run_time}", f"file: {name}  (sha1 {digest})",
              f"OVERALL QC GRADE: {qc_overall}" + ("" if qc_overall in (rq.PASS, rq.CAUTION) else "   <-- read the QC report below before using any number"),
@@ -824,7 +838,8 @@ with tab_out:
               f"check band width limits: {rc.CHECK_BAND_FWHM[0]:g}-{rc.CHECK_BAND_FWHM[1]:g} cm-1",
               "fit: " + "; ".join(f"{k}: {v}" for k, v in rc.FIT_DETAILS.items()),
               f"spike detection: threshold {rc.SPIKE_DEFAULTS['threshold']:g} x local noise, sharpness {rc.SPIKE_DEFAULTS['sharpness']:g}; {rc.SPIKE_DEFAULTS['repair']}",
-              "random numbers: none used", "libraries: " + ", ".join(f"{k} {v}" for k, v in rc.library_versions().items())]
+              f"random numbers: none in the fit or in any reported number; residual check uses numpy default_rng, seed {rc.RESIDUAL_CHECK['seed']}, {rc.RESIDUAL_CHECK['n_sim']} simulated spectra",
+              "libraries: " + ", ".join(f"{k} {v}" for k, v in rc.library_versions().items())]
     report = "\n".join(lines) + "\n"
     e1, e2, e3, e4 = st.columns(4)
     e1.download_button(ui("各点の結果 (CSV)", "Per-point results (CSV)"), rc.to_csv_bytes(judged.round(5)), file_name=f"{stem}_points.csv", mime="text/csv", **WIDE_DOWNLOAD)

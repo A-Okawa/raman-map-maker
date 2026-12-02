@@ -118,7 +118,7 @@ def test_qc_report_panel():
     assert not at.exception, at.exception
     grade, box = _qc(at)                                   # line averaging: the fit-recipe check runs by itself
     table = box.dataframe[0].value
-    assert list(table.columns)[2] == "判定" and len(table) == 9
+    assert list(table.columns)[2] == "判定" and len(table) == 10
     assert "NOT EVALUATED" not in set(table["判定"]), table[["項目", "判定"]]
     assert grade in ("PASS", "CAUTION", "WARNING"), grade
     assert grade == max(table["判定"], key=["PASS", "CAUTION", "WARNING", "FAIL"].index)        # the worst single grade

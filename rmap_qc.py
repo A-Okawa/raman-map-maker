@@ -44,10 +44,11 @@ def overall(items: list[dict]) -> str:
 
 def build(meta: dict, judged: pd.DataFrame, info: dict, drift: dict | None, method: pd.DataFrame | None,
           spike_info: dict, band: str, check_band: str, limits_provisional: bool, limits_changed: bool,
-          warn: dict | None = None) -> list[dict]:
+          warn: dict | None = None, resid: dict | None = None) -> list[dict]:
     """The QC items for one analysis.
 
     spike_info: dict(n_channels, n_spectra, n_fitted_in_window, n_passing_in_window, repaired)
+    resid: result of rmap_core.residual_check, or None when it was not run
     """
     w = {**rc.WARN_DEFAULTS, **(warn or {})}
     items = []
@@ -186,6 +187,34 @@ def build(meta: dict, judged: pd.DataFrame, info: dict, drift: dict | None, meth
                            ("該当する点のスペクトルを確認してください。", "Check the spectra of these points."), ["fitted spectra (first 20): " + ", ".join(map(str, idx))]))
     else:
         items.append(_item("argmax", name, False, PASS, f"{n_arg} / {n_ok}", crit, ("", "")))
+
+    name = ("残差の構造（モデルとの合い方）", "Structure in the residuals (fit of the model)")
+    crit = (f"合格点の残差の隣接相関 r₁ の平均が、雑音だけの模擬スペクトルと差がない（片側 p ≥ {w['resid_p']:g}）",
+            f"mean neighbour correlation r₁ of the residuals of the passing spectra no higher than for simulated noise-only spectra (one-sided p ≥ {w['resid_p']:g})")
+    if resid is None or not resid.get("n") or not np.isfinite(resid.get("p", np.nan)):
+        why = (("残差の確認を実行していません。", "The residual check was not run.") if resid is None else
+               ("合格したスペクトルがないか、模擬スペクトルのフィットができませんでした。", "No spectrum passes, or the simulated spectra could not be fitted."))
+        items.append(_item("residual", name, False, NOT_EVALUATED, "–", crit, why))
+    else:
+        value = (f"mean r1 {resid['mean_r1']:+.3f} (n = {resid['n']}); simulated {resid['null_mean']:+.3f}, SD {resid['null_sd']:.3f}; "
+                 f"z = {resid['z']:+.2f}, p = {resid['p']:.3g}")
+        details = [f"simulation: {resid['n_sim_ok']} of {resid['n_sim']} noise-only spectra from the median passing fit, seed {resid['seed']}, {resid['n_window']} channels in the window",
+                   f"single spectra above the simulated 97.5 % point (r1 > {resid['null_q']:+.3f}; about 2.5 % expected by chance): {resid['n_high']} of {resid['n']}"
+                   + (" - fitted spectra (first 20): " + ", ".join(map(str, resid["high"])) if resid["high"] else "")]
+        if resid["p"] < w["resid_p"]:
+            items.append(_item("residual", name, False, CAUTION, value, crit,
+                               ("残差が、雑音だけの場合より波打っています。バンドがモデル（Lorentz 関数 1 本＋直線）と合っていない可能性があります："
+                                "肩や 2 本目のバンド、Lorentz 関数でない形状（装置による広がりなど）、または隣り合うチャンネルの雑音の相関。"
+                                f"問題のないマップでも、約 {w['resid_p']:.0%} は偶然に該当します。",
+                                "The residuals wave more than noise alone would make them. The band may not follow the model (one Lorentzian + line): "
+                                "a shoulder or second band, a non-Lorentzian shape (e.g. instrument broadening), or noise correlated between neighbouring channels. "
+                                f"A clean map is flagged by chance in about {w['resid_p']:.0%} of cases."),
+                               ("スペクトルを開いて残差を見てください。ずれが中心に対して対称なら中心への影響は小さく、片側だけの肩なら中心がずれます。"
+                                "表面付近と基準領域で残差の形が違う場合、シフトにバンド形状の変化が混ざっている可能性があります。モデルは変更していません。",
+                                "Open the spectra and look at the residuals. A misfit symmetric about the centre hardly moves it; a shoulder on one side does. "
+                                "If the residual looks different near the surface and in the reference region, a change of band shape may be mixed into the shift. The model is not changed."), details))
+        else:
+            items.append(_item("residual", name, False, PASS, value, crit, ("", ""), details=details))
 
     name = ("窓内のスパイク", "Spikes inside the fit window")
     crit = ("合格点の窓内に、補間したチャンネルがない", "no interpolated channel inside the window of a passing spectrum")

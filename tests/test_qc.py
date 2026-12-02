@@ -43,12 +43,13 @@ def analyse(m, bx=1, by=0, repair=True, run_method=True, band="SiC TO (770-822)"
     method = rc.method_check(b, j, lo, hi, b.spectra, "x", surface, 1, ref_from, None, 0.0, 6.0) if (run_method and j["ok"].any()) else None
     spike_info = dict(n_channels=int(spikes.sum()), n_spectra=int(spikes.any(axis=1).sum()), n_fitted_in_window=int(bflag.sum()),
                       n_passing_in_window=int((bflag & j["ok"].to_numpy()).sum()), repaired=repair)
-    items = rq.build(b.meta, j, info, drift, method, spike_info, band, "Yb2Si2O7 (905-940)", provisional, bool(qc), warn)
+    resid = rc.residual_check(b.x, j, lo, hi) if j["ok"].any() else None
+    items = rq.build(b.meta, j, info, drift, method, spike_info, band, "Yb2Si2O7 (905-940)", provisional, bool(qc), warn, resid)
     return {i["key"]: i for i in items}, rq.overall(items), j, prof, info, items
 
 
 def good_map(**kw):
-    m, truth = synthetic(nx=24, ny=12, noise=2.0, seed=3, shift_near=3.5, decay=6.0, empty_cols=2, **kw)
+    m, truth = synthetic(nx=24, ny=12, noise=2.0, seed=12, shift_near=3.5, decay=6.0, empty_cols=2, **kw)      # seed 3 is one of the ~5 % of clean maps the residual check flags by chance
     return with_input_checks(m), truth
 
 
@@ -76,7 +77,7 @@ def test_wrong_unit_fails_and_is_not_offset_by_good_checks():
     m.meta["x_unit"] = "nm"
     items, overall, *_ = analyse(m)
     assert items["input_unit"]["grade"] == rq.FAIL and overall == rq.FAIL
-    assert sum(i["grade"] == rq.PASS for i in items.values()) >= 6       # everything else is fine, the overall grade is still FAIL
+    assert sum(i["grade"] == rq.PASS for i in items.values()) >= 7       # everything else is fine, the overall grade is still FAIL
 
 
 def test_noisy_data_warns():
@@ -168,6 +169,46 @@ def test_fit_recipe_dependence_warns():
             m.spectra[i] += side
     items, overall, *_ = analyse(m)
     assert items["method"]["grade"] == rq.WARNING and overall == rq.WARNING, items["method"]["value"]
+
+
+def test_residual_check_finds_a_second_band_the_other_checks_miss():
+    m, _ = good_map()
+    items, overall, *_ = analyse(m)
+    r = items["residual"]
+    assert r["grade"] == rq.PASS and "seed 20261202" in r["details"][0], r
+    side = 8.0 / (1 + ((m.x - 784.0) / 4.0) ** 2)             # a weak second band near the surface only
+    for i in range(m.n):
+        if 2 <= m.col[i] <= 7:
+            m.spectra[i] += side
+    items, overall, j, *_ = analyse(m)
+    others = {k: v["grade"] for k, v in items.items() if k != "residual"}
+    assert set(others.values()) == {rq.PASS}, others                      # every other check passes ...
+    assert items["residual"]["grade"] == rq.CAUTION and overall == rq.CAUTION, items["residual"]["value"]      # ... this one does not
+    assert "not changed" in items["residual"]["action_en"]
+
+
+def test_residual_check_is_calibrated_and_repeatable():
+    x = np.arange(740.0, 852.0, 1.86)
+    rng = np.random.default_rng(21)
+
+    def judged(n, second=0.0):
+        rows = [rc.fit_one(x, 300 / (1 + ((x - 796) / 6) ** 2) + 300 * second / (1 + ((x - 789) / 5) ** 2) + 100 + rng.normal(0, 15, x.size), 770, 822) for _ in range(n)]
+        return rc.judge(pd.DataFrame(rows), 770, 822, channel=1.86)
+
+    clean = [rc.residual_check(x, judged(20), 770, 822, n_sim=150, seed=k)["p"] for k in range(60)]
+    assert np.mean(np.array(clean) < 0.05) <= 0.15, np.mean(np.array(clean) < 0.05)       # close to the nominal 5 %, not the 14-22 % of a fixed limit
+    hit = [rc.residual_check(x, judged(20, 0.3), 770, 822, n_sim=150, seed=k)["p"] for k in range(15)]
+    assert np.mean(np.array(hit) < 0.05) >= 0.8, hit
+    j = judged(20)
+    a, b = rc.residual_check(x, j, 770, 822), rc.residual_check(x, j, 770, 822)
+    assert a == b and a["seed"] == rc.RESIDUAL_CHECK["seed"] and a["n_sim_ok"] == rc.RESIDUAL_CHECK["n_sim"]      # same seed, same answer
+    assert -0.3 < a["null_mean"] < -0.1                                    # fitting five parameters pulls r1 below zero
+    none = rc.residual_check(x, j.assign(ok=False), 770, 822)
+    assert none["n"] == 0 and np.isnan(none["p"])
+    m, _ = good_map()
+    *_, items = analyse(m, run_method=True)
+    it = {i["key"]: i for i in rq.build(m.meta, j, {"ref_n": 0}, None, None, {}, "SiC TO (770-822)", "x", False, False)}
+    assert it["residual"]["grade"] == rq.NOT_EVALUATED                      # not run -> not evaluated, never a pass
 
 
 def test_numerically_awkward_spectra_do_not_crash_or_pass():
